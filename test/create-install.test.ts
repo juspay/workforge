@@ -35,6 +35,7 @@ beforeAll(() => {
       file,
       `#!/bin/sh
 echo "${name} $*" >> "$WF_INSTALL_LOG"
+[ "$1" = run ] && exit 0
 case " $* " in
   *" ${fake.noLockfileFlag} "*) ;;
   *)
@@ -72,6 +73,9 @@ type Setup = {
   /** Written into the main checkout only. */
   untracked?: Record<string, string>;
   preference?: string;
+  /** Answer the confirmation prompt instead of passing -y. */
+  confirm?: boolean;
+  env?: Record<string, string>;
 };
 
 function commit(repo: Fixture, files: Record<string, string>): void {
@@ -83,7 +87,7 @@ function commit(repo: Fixture, files: Record<string, string>): void {
   gitIn(repo.seed, ['push', '-q', 'origin', 'release']);
 }
 
-function createWorktree({ tracked = {}, untracked = {}, preference }: Setup) {
+function createWorktree({ tracked = {}, untracked = {}, preference, confirm, env }: Setup) {
   const repo = makeRepo({ primary: 'release' });
   commit(repo, { 'package.json': '{"name":"x"}\n', ...tracked });
   for (const [name, content] of Object.entries(untracked)) {
@@ -98,7 +102,10 @@ function createWorktree({ tracked = {}, untracked = {}, preference }: Setup) {
   );
   writeFileSync(log, '', 'utf8');
 
-  const run = runCli(repo.local, ['create', '-t', 'feat', '-n', 'a', '-y']);
+  const args = ['create', '-t', 'feat', '-n', 'a'];
+  const run = confirm
+    ? runCli(repo.local, args, { input: 'y\n', env: { WORKFORGE_SKIP_SETUP: '', ...env } })
+    : runCli(repo.local, [...args, '-y']);
   const worktree = path.join(repo.root, 'feat/a');
   expect(existsSync(worktree), run.output).toBe(true);
 
@@ -188,5 +195,85 @@ describe('create: package manager detection', () => {
 
     expect(result.installs, result.output).toEqual(['pnpm install --lockfile=false']);
     expect(result.status).toBe('');
+  });
+});
+
+describe('create: the confirmation prompt and the install agree about the setup script', () => {
+  const withSetup = (extra: Record<string, string> = {}) =>
+    JSON.stringify({ name: 'x', scripts: { setup: 'echo ready' }, ...extra }) + '\n';
+
+  it.each([
+    ['nothing identifies a manager', {}, {}],
+    ['only an untracked lockfile is in the main checkout', {}, { 'pnpm-lock.yaml': 'x\n' }],
+    ['Yarn 2+ has no tracked yarn.lock', { 'package.json': withSetup({ packageManager: 'yarn@4.5.0' }) }, {}]
+  ])('says there will be no setup, and runs none, when %s', (_case, tracked, untracked) => {
+    const result = createWorktree({
+      tracked: { 'package.json': withSetup(), ...tracked },
+      untracked,
+      confirm: true
+    });
+
+    expect(result.output).toContain('Setup script: will not run, because no dependencies will be installed');
+    expect(result.output).not.toContain('run setup" runs after install');
+    expect(result.installs, result.output).toEqual([]);
+    expect(result.status).toBe('');
+  });
+
+  it.each([
+    ['a tracked lockfile', 'pnpm', 'pnpm install', { 'pnpm-lock.yaml': 'x\n' }, {}],
+    [
+      'the packageManager field',
+      'yarn',
+      'yarn install --no-lockfile',
+      { 'package.json': withSetup({ packageManager: 'yarn@1.22.22' }) },
+      {}
+    ],
+    // The main checkout is behind the remote, so only the start point's
+    // .gitignore covers this lockfile.
+    [
+      'a lockfile the start point ignores',
+      'npm',
+      'npm install',
+      { '.gitignore': '.env\npackage-lock.json\n' },
+      { 'package-lock.json': '{}\n' }
+    ],
+    [
+      'Yarn 2+ and an ignored yarn.lock',
+      'yarn',
+      'yarn install',
+      {
+        '.gitignore': '.env\nyarn.lock\n',
+        'package.json': withSetup({ packageManager: 'yarn@4.5.0' })
+      },
+      {}
+    ]
+  ])(
+    'names the manager that then installs and runs setup, for %s',
+    (_case, manager, install, tracked, untracked) => {
+      const result = createWorktree({
+        tracked: { 'package.json': withSetup(), ...tracked },
+        untracked,
+        confirm: true
+      });
+
+      expect(result.output).toContain(`"${manager} run setup" runs after install`);
+      expect(result.installs, result.output).toEqual([install, `${manager} run setup`]);
+      expect(result.status).toBe('');
+    }
+  );
+
+  it('still creates the worktree when the prompt cannot make a temporary folder', () => {
+    // A file where the temporary directory should be.
+    const notADirectory = path.join(makeTempDir(), 'file');
+    writeFileSync(notADirectory, '', 'utf8');
+
+    const result = createWorktree({
+      tracked: { 'package.json': withSetup({ packageManager: 'pnpm@9.0.0' }) },
+      confirm: true,
+      env: { TMPDIR: notADirectory }
+    });
+
+    expect(result.output).toContain('"pnpm run setup" runs after install');
+    expect(result.installs, result.output).toEqual(['pnpm install --lockfile=false', 'pnpm run setup']);
   });
 });

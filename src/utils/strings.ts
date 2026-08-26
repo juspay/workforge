@@ -61,3 +61,19 @@ export function toKebabCase(input: string): string {
     .replace(/-+/g, '-')                // Collapse multiple hyphens to single
     .replace(/^-+|-+$/g, '');           // Remove leading/trailing hyphens
 }
+
+/**
+ * Quote repository-supplied text before showing it to someone who is asked to
+ * approve it, so the terminal cannot reorder or hide any of it.
+ *
+ * JSON.stringify escapes quotes, backslashes, C0 controls (U+0000 to U+001F)
+ * and lone surrogates. Also escaped here: DEL (U+007F), the C1 controls (U+0080
+ * to U+009F) and the bidirectional controls U+061C, U+200E, U+200F, U+202A to
+ * U+202E and U+2066 to U+2069. Everything else is shown as it is.
+ */
+export function quoteForTerminal(text: string): string {
+  return JSON.stringify(text).replace(
+    /[\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
+}

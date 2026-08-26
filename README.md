@@ -107,6 +107,29 @@ workforge create -t doc -n api-guide -y
 - `-b, --base`: Base branch to fork from (default: auto-detected primary branch). Accepts a branch that exists only on the remote, a tag, or a commit SHA.
 - `-j, --ticket`: Jira ticket ID (format: BZ-12345)
 - `-y, --yes`: Skip confirmations
+- `-s, --switch`: Open a shell in the new worktree when it is ready (see below). Here `-s` means `--switch`; on `close` it means `--skip-sync`
+- `--skip-setup`: Do not run the repository's `setup` script (see below)
+
+#### Repository setup script
+
+When the new worktree's `package.json` declares a `setup` script, `create` runs it with your package manager (for example `pnpm run setup`) after dependencies install successfully. **This is on by default**, and it runs code from the branch you are forking from. The confirmation prompt shows the command before anything is created, or says that it will not run because no dependencies will be installed; `-y` skips that prompt.
+
+To turn it off:
+
+```bash
+workforge create -t feat -n api --skip-setup
+WORKFORGE_SKIP_SETUP=1 workforge create -t feat -n api
+```
+
+- A failing script does not undo the worktree. It is listed in the warnings at the end.
+- The script is stopped after 15 minutes. Set `WORKFORGE_SETUP_TIMEOUT_SECONDS` to change the limit.
+- A timeout or Ctrl-C stops the script and the processes it can trace to it. A process that had detached from the script, or a background process whose parent had exited before it was noticed, may keep running.
+- On Ctrl-C in a terminal, the script is not signalled a second time: it gets 5 seconds to exit before what is left is killed. A second Ctrl-C kills it at once.
+- When stdin is not a terminal (CI, pipes), the script gets no input, so it cannot wait at a prompt.
+
+#### Switching into the new worktree
+
+`--switch` starts a new shell (`$SHELL`) inside the worktree. It is a **subshell**: type `exit` to return to where you started. A program cannot change the directory of the shell that launched it. The subshell has `WORKFORGE_WORKSPACE` and `WORKFORGE_BRANCH` set. When stdin or stdout is not a terminal, no shell is opened and the `cd` command is printed instead.
 
 ### 2. Close - Close Worktrees with Intelligent Sync
 
@@ -459,6 +482,8 @@ The manager is read from the new worktree, in this order:
 3. A git-ignored lockfile in the main repository
 4. **None of these** → the install is skipped
 
+When the install is skipped, `create` does not run the repository's `setup` script either.
+
 A manager set in the configuration overrides this. If the chosen manager's lockfile is neither tracked nor git-ignored, the install runs without writing one, so the worktree stays clean for `close`. Yarn 2+ cannot do that, so its install is skipped.
 
 ### Automatic Installation
@@ -466,6 +491,7 @@ A manager set in the configuration overrides this. If the chosen manager's lockf
 - Executes in the new worktree directory (not original repo)
 - Shows installation progress with package manager output
 - Handles errors gracefully with helpful messages
+- Runs the repository's `setup` script afterwards, if it has one (see [Repository setup script](#repository-setup-script))
 
 ## Folder Structure
 
