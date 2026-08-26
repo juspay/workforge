@@ -154,13 +154,21 @@ export type CliResult = {
   output: string;
 };
 
+export type CliOptions = {
+  /** Variables to add to, or override in, the inherited environment. */
+  env?: Record<string, string>;
+  /** Text to feed to stdin, which is a pipe either way. */
+  input?: string;
+};
+
 /** Run the built CLI in `cwd`. Never throws on a non-zero exit. */
-export function runCli(cwd: string, args: string[]): CliResult {
+export function runCli(cwd: string, args: string[], options: CliOptions = {}): CliResult {
   const result = spawnSync(process.execPath, [CLI, ...args], {
     cwd,
     encoding: 'utf8',
     stdio: 'pipe',
-    env: { ...process.env, FORCE_COLOR: '0', GIT_TERMINAL_PROMPT: '0' }
+    input: options.input,
+    env: { ...process.env, FORCE_COLOR: '0', GIT_TERMINAL_PROMPT: '0', ...options.env }
   });
 
   const stdout = result.stdout ?? '';

@@ -1,13 +1,16 @@
 import { describe, it, expect, afterAll } from 'vitest';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'fs';
 import * as path from 'path';
+import { spawn } from 'child_process';
 import {
+  CLI,
   makeRepo,
   makeTempDir,
   cleanupFixtures,
   runCli,
   gitIn,
-  branchExists
+  branchExists,
+  type Fixture
 } from './helpers/fixtures.js';
 
 afterAll(cleanupFixtures);
@@ -237,5 +240,258 @@ describe('create: worktree placement and extras', () => {
     expect(run.output).toContain('Installing dependencies');
     expect(run.output).toContain('Workspace created successfully');
     expect(existsSync(path.join(repo.root, 'feat/k'))).toBe(true);
+  });
+});
+
+/**
+ * A repository that installs with npm and no dependencies, so nothing touches
+ * the network. Its `setup` script leaves a marker file behind when it runs.
+ */
+function makeNodeRepo(scripts: Record<string, string>, files: Record<string, string> = {}): Fixture {
+  const repo = makeRepo({ primary: 'release' });
+  const manifest = { name: 'fixture', version: '1.0.0', scripts };
+  const lock = {
+    name: 'fixture',
+    version: '1.0.0',
+    lockfileVersion: 3,
+    requires: true,
+    packages: { '': { name: 'fixture', version: '1.0.0' } }
+  };
+  writeFileSync(path.join(repo.seed, 'package.json'), JSON.stringify(manifest), 'utf8');
+  writeFileSync(path.join(repo.seed, 'package-lock.json'), JSON.stringify(lock), 'utf8');
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(path.join(repo.seed, name), content, 'utf8');
+  }
+  gitIn(repo.seed, ['add', '-A']);
+  gitIn(repo.seed, ['commit', '--quiet', '-m', 'node project']);
+  gitIn(repo.seed, ['push', '--quiet', 'origin', 'release']);
+  return repo;
+}
+
+/** A throwaway home, so neither workforge nor npm reads or writes the real one. */
+function isolatedEnv(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    HOME: makeTempDir('wf-home-'),
+    npm_config_offline: 'true',
+    npm_config_audit: 'false',
+    npm_config_fund: 'false',
+    npm_config_update_notifier: 'false',
+    WORKFORGE_SKIP_SETUP: '',
+    WORKFORGE_SETUP_TIMEOUT_SECONDS: '',
+    ...extra
+  };
+}
+
+const MARK = `node -e "require('fs').writeFileSync('setup-ran','')"`;
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readPid(file: string): number {
+  const pid = Number(readFileSync(file, 'utf8'));
+  expect(pid).toBeGreaterThan(1);
+  return pid;
+}
+
+/**
+ * Expects the process to end. It is only looked at, never signalled, because
+ * the number came from a file; the fixtures' processes end by themselves.
+ */
+async function expectGone(pid: number, message?: string): Promise<void> {
+  await expect.poll(() => isRunning(pid), { message }).toBe(false);
+}
+
+describe('create: repo setup script', () => {
+  const create = ['create', '-t', 'feat', '-n', 's', '-y'];
+  const marker = (repo: Fixture) => path.join(repo.root, 'feat/s/setup-ran');
+
+  it('runs the setup script when package.json declares one', () => {
+    const repo = makeNodeRepo({ setup: MARK });
+
+    const run = runCli(repo.local, create, { env: isolatedEnv() });
+
+    expect(run.output).toContain('Repo setup script completed');
+    expect(existsSync(marker(repo))).toBe(true);
+  });
+
+  it('does nothing extra when there is no setup script', () => {
+    const repo = makeNodeRepo({ test: 'echo ok' });
+
+    const run = runCli(repo.local, create, { env: isolatedEnv() });
+
+    expect(run.output).toContain('Dependencies installed successfully');
+    expect(run.output).not.toContain('setup script');
+    expect(run.output).not.toContain('warning(s)');
+  });
+
+  it('is skipped by WORKFORGE_SKIP_SETUP=1', () => {
+    const repo = makeNodeRepo({ setup: MARK });
+
+    const run = runCli(repo.local, create, {
+      env: isolatedEnv({ WORKFORGE_SKIP_SETUP: '1' })
+    });
+
+    expect(run.output).toContain('WORKFORGE_SKIP_SETUP=1: skipping');
+    expect(existsSync(marker(repo))).toBe(false);
+  });
+
+  it('is skipped by --skip-setup', () => {
+    const repo = makeNodeRepo({ setup: MARK });
+
+    const run = runCli(repo.local, [...create, '--skip-setup'], { env: isolatedEnv() });
+
+    expect(run.output).toContain('--skip-setup: skipping');
+    expect(existsSync(marker(repo))).toBe(false);
+  });
+
+  it('records a warning and still completes when the script fails', () => {
+    const repo = makeNodeRepo({ setup: 'exit 3' });
+
+    const run = runCli(repo.local, create, { env: isolatedEnv() });
+
+    expect(run.status).toBe(0);
+    expect(run.output).toContain('Completed with 1 warning(s)');
+    expect(run.output).toContain('• Repo setup script (npm run setup) failed: exit code 3');
+  });
+
+  it('is not run when the install fails, and the summary says the install failed', () => {
+    const repo = makeNodeRepo({ preinstall: 'exit 1', setup: MARK });
+
+    const run = runCli(repo.local, create, { env: isolatedEnv() });
+
+    expect(run.status).toBe(0);
+    expect(run.output).toContain('• Dependency installation failed (npm install)');
+    expect(run.output).not.toContain("Running the repo's setup script");
+    expect(existsSync(marker(repo))).toBe(false);
+  });
+
+  it('gives the script no stdin when its own stdin is not a terminal', () => {
+    // /dev/null is a character device; the pipe the CLI is given here is not.
+    const repo = makeNodeRepo(
+      { setup: 'node stdin-kind.cjs' },
+      {
+        'stdin-kind.cjs':
+          "const fs = require('fs');\n" +
+          "fs.writeFileSync('setup-ran', String(fs.fstatSync(0).isCharacterDevice()));\n"
+      }
+    );
+
+    runCli(repo.local, create, { env: isolatedEnv() });
+
+    expect(readFileSync(marker(repo), 'utf8')).toBe('true');
+  });
+
+  it('stops a script that outlives the timeout, along with what it started', async () => {
+    const repo = makeNodeRepo(
+      // The trailing command keeps a shell between npm and the hanging process.
+      { setup: 'node hang.cjs && echo done' },
+      {
+        'hang.cjs':
+          "require('fs').writeFileSync('setup-pid', String(process.pid));\n" +
+          'setTimeout(() => {}, 60000);\n'
+      }
+    );
+
+    const run = runCli(repo.local, create, {
+      env: isolatedEnv({ WORKFORGE_SETUP_TIMEOUT_SECONDS: '15' })
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.output).toContain('timed out after 15s');
+    expect(run.output).toContain('Completed with 1 warning(s)');
+    const pid = Number(readFileSync(path.join(repo.root, 'feat/s/setup-pid'), 'utf8'));
+    await expect.poll(() => isRunning(pid)).toBe(false);
+  });
+
+  // hang.cjs starts a child in a process group of its own that ignores SIGTERM,
+  // so signalling the script's group alone would leave it running.
+  const detachedChild = {
+    'hang.cjs':
+      "const { spawn } = require('child_process');\n" +
+      "spawn(process.execPath, ['stubborn.cjs'], { detached: true, stdio: 'ignore' });\n" +
+      'setTimeout(() => {}, 60000);\n',
+    'stubborn.cjs':
+      "process.on('SIGTERM', () => {});\n" +
+      "require('fs').writeFileSync('child-pid', String(process.pid));\n" +
+      'setTimeout(() => {}, 60000);\n'
+  };
+
+  it('also stops a child of the script that left its process group', async () => {
+    const repo = makeNodeRepo({ setup: 'node hang.cjs' }, detachedChild);
+
+    const run = runCli(repo.local, create, {
+      env: isolatedEnv({ WORKFORGE_SETUP_TIMEOUT_SECONDS: '15' })
+    });
+
+    expect(run.output).toContain('stopped along with the processes it started');
+    const pid = readPid(path.join(repo.root, 'feat/s/child-pid'));
+    await expectGone(pid, `the child is still running; the run printed:\n${run.output}`);
+  });
+
+  it('stops the whole process tree when interrupted', async () => {
+    const repo = makeNodeRepo({ setup: 'node hang.cjs' }, detachedChild);
+    const pidFile = path.join(repo.root, 'feat/s/child-pid');
+    const cli = spawn(process.execPath, [CLI, ...create], {
+      cwd: repo.local,
+      stdio: 'ignore',
+      env: { ...process.env, ...isolatedEnv() }
+    });
+    const exited = new Promise((resolve) => cli.on('exit', (_code, signal) => resolve(signal)));
+
+    await expect.poll(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8') !== '', {
+      timeout: 60_000
+    }).toBe(true);
+    cli.kill('SIGINT');
+
+    expect(await exited).toBe('SIGINT');
+    await expectGone(readPid(pidFile));
+  });
+
+  it('names the script in the confirmation prompt before anything is created', () => {
+    const repo = makeNodeRepo({ setup: MARK });
+
+    const run = runCli(repo.local, ['create', '-t', 'feat', '-n', 's'], {
+      env: isolatedEnv(),
+      input: 'n\n'
+    });
+
+    expect(run.output).toContain('"npm run setup" runs after install');
+    expect(run.output).toContain('setup-ran');
+    expect(run.output).toContain('Operation cancelled by user');
+    expect(existsSync(path.join(repo.root, 'feat/s'))).toBe(false);
+  });
+
+  it('documents the opt-outs in create --help', () => {
+    const run = runCli(makeTempDir(), ['create', '--help'], { env: isolatedEnv() });
+
+    // yargs wraps descriptions to the terminal width, even inside a word.
+    const help = run.output.replace(/\s+/g, '');
+    expect(help).toContain('--skip-setup');
+    expect(help).toContain('WORKFORGE_SKIP_SETUP=1');
+    expect(help).toContain('-smeans--switchhere;onclose,-smeans--skip-sync');
+  });
+});
+
+describe('create: --switch', () => {
+  it('does not open a shell when stdio is not a terminal', () => {
+    const repo = makeRepo({ primary: 'release' });
+    const bin = makeTempDir('wf-shell-');
+    const shell = path.join(bin, 'shell.sh');
+    writeFileSync(shell, `#!/bin/sh\n: > '${path.join(bin, 'shell-opened')}'\n`, 'utf8');
+    chmodSync(shell, 0o755);
+
+    const run = runCli(repo.local, ['create', '-t', 'feat', '-n', 'w', '--switch', '-y'], {
+      env: isolatedEnv({ SHELL: shell })
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.output).toContain('--switch ignored: not an interactive terminal');
+    expect(existsSync(path.join(bin, 'shell-opened'))).toBe(false);
   });
 });

@@ -1,5 +1,15 @@
 import { execFileSync, spawnSync } from 'child_process';
-import { existsSync, copyFileSync, mkdirSync, readFileSync } from 'fs';
+import {
+  existsSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  writeFileSync
+} from 'fs';
+import { tmpdir } from 'os';
 import * as path from 'path';
 import chalk from 'chalk';
 import { WorkspaceConfig, PathConfig, WorktreeInfo, ErrorLike, BranchStartPoint } from '../types/index.js';
@@ -8,7 +18,22 @@ import { ProjectIdentifier } from '../core/ProjectIdentifier.js';
 import { WorktreeResolver } from '../core/WorktreeResolver.js';
 import { BranchResolver } from '../core/BranchResolver.js';
 import { toError } from '../utils/errors.js';
-import { toKebabCase } from '../utils/strings.js';
+import { quoteForTerminal, toKebabCase } from '../utils/strings.js';
+import { runSetupProcess } from '../core/SetupProcess.js';
+
+const DEFAULT_SETUP_TIMEOUT_SECONDS = 15 * 60;
+
+/** The `scripts.setup` entry of a package.json, or null when it declares none. */
+function readSetupScript(manifestText: string): string | null {
+  try {
+    const manifest = JSON.parse(manifestText) as { scripts?: Record<string, string> };
+    const script = manifest.scripts?.setup;
+    return typeof script === 'string' ? script : null;
+  } catch {
+    // an unreadable/!JSON manifest is the install step's problem, not ours
+    return null;
+  }
+}
 
 /**
  * Lockfiles per manager, in detection order. The first name is the one a fresh
@@ -27,6 +52,31 @@ const NO_LOCKFILE_FLAGS: Record<string, string> = {
   npm: '--no-package-lock',
   bun: '--no-save'
 };
+
+/**
+ * What detection needs to know about the new worktree. It is answered from the
+ * worktree once that exists, and from the start point's files before then.
+ */
+type CheckoutView = {
+  /** Text of the root package.json, or null when there is none. */
+  manifest(): string | null;
+  isTracked(file: string): boolean;
+  isIgnored(file: string): boolean;
+};
+
+type InstallPlan =
+  | { manager: string; command: string; args: string[] }
+  | { skipReason: string; advice: string };
+
+function declaredPackageManager(manifestText: string | null): { name: string; major: number } | null {
+  try {
+    const manifest = JSON.parse(manifestText ?? '') as { packageManager?: unknown };
+    const match = /^(npm|pnpm|yarn|bun)@(\d+)/.exec(String(manifest.packageManager));
+    return match ? { name: match[1], major: Number(match[2]) } : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Create Command
@@ -83,6 +133,11 @@ export class CreateCommand {
       await this.runIndependently('Update project metadata', () => this.updateProjectMetadata());
 
       this.logSuccess();
+
+      if (this.config.switchTo) {
+        this.switchToWorkspace();
+      }
+
       process.exit(0);
     } catch (error) {
       this.handleError(toError(error));
@@ -555,7 +610,7 @@ export class CreateCommand {
   Branch: ${this.paths.branchName}
   Workspace: ${this.paths.workspacePath}
   Base: ${this.config.base}
-  Forking from: ${this.startPoint?.startPoint}`);
+  Forking from: ${this.startPoint?.startPoint}${this.describePendingSetup()}`);
 
     const { confirm } = await inquirer.default.prompt([
       {
@@ -570,6 +625,103 @@ export class CreateCommand {
       this.log('info', 'Operation cancelled by user');
       process.exit(0);
     }
+  }
+
+  private isSetupSkipped(): boolean {
+    return this.config.skipSetup === true || process.env.WORKFORGE_SKIP_SETUP === '1';
+  }
+
+  /**
+   * The line the confirmation prompt adds when the repository has a setup
+   * script. The worktree does not exist yet, so everything is read from the
+   * commit it will be created from.
+   */
+  private describePendingSetup(): string {
+    const startPoint = this.startPoint?.startPoint;
+    if (!this.paths?.repoRoot || !startPoint || this.isSetupSkipped()) {
+      return '';
+    }
+
+    const view = this.startPointView(startPoint);
+    const manifest = view.manifest();
+    const script = manifest === null ? null : readSetupScript(manifest);
+    if (script === null) {
+      return '';
+    }
+
+    const plan = this.planInstall(view);
+    if ('skipReason' in plan) {
+      return (
+        `\n  Setup script: will not run, because no dependencies will be installed ` +
+        `(${plan.skipReason})`
+      );
+    }
+
+    return (
+      `\n  Setup script: "${plan.command} run setup" runs after install, executing ${quoteForTerminal(script)}` +
+      `\n                (skip with --skip-setup or WORKFORGE_SKIP_SETUP=1)`
+    );
+  }
+
+  private startPointView(startPoint: string): CheckoutView {
+    const git = (...args: string[]) =>
+      spawnSync('git', args, { cwd: this.paths!.repoRoot, stdio: 'pipe', encoding: 'utf8' });
+    const read = (file: string): string | null => {
+      const shown = git('show', `${startPoint}:${file}`);
+      return shown.status === 0 ? shown.stdout : null;
+    };
+
+    return {
+      manifest: () => read('package.json'),
+      isTracked: (file) => Boolean(git('ls-tree', '--name-only', startPoint, '--', file).stdout),
+      isIgnored: (file) => this.isIgnoredBy(read('.gitignore'), file)
+    };
+  }
+
+  /**
+   * Whether a root file would be git-ignored in a checkout holding this root
+   * .gitignore. `check-ignore` only reads rules from a directory, and the main
+   * checkout's may differ, so the rules go into an empty directory of their own.
+   */
+  private isIgnoredBy(rules: string | null, file: string): boolean {
+    const gitDir = spawnSync('git', ['rev-parse', '--absolute-git-dir'], {
+      cwd: this.paths!.repoRoot,
+      stdio: 'pipe',
+      encoding: 'utf8'
+    }).stdout.trim();
+    // Only the confirmation prompt asks this, so a temporary folder that cannot
+    // be used means "not ignored" rather than a failed create.
+    let scratch: string;
+    try {
+      scratch = mkdtempSync(path.join(tmpdir(), 'workforge-ignore-'));
+    } catch {
+      return false;
+    }
+    const rulesFile = path.join(scratch, '.gitignore');
+    let ignored = false;
+
+    try {
+      if (rules !== null) {
+        writeFileSync(rulesFile, rules, 'utf8');
+      }
+      const checked = spawnSync(
+        'git',
+        [`--git-dir=${gitDir}`, `--work-tree=${scratch}`, 'check-ignore', '--no-index', '-q', '--', file],
+        { cwd: scratch, stdio: 'pipe' }
+      );
+      ignored = checked.status === 0;
+    } catch {
+      // the rules could not be written
+    }
+
+    try {
+      rmSync(rulesFile, { force: true });
+      // Not recursive: this can only ever remove the directory if it is empty.
+      rmdirSync(scratch);
+    } catch {
+      return false;
+    }
+    return ignored;
   }
 
   private async createWorkspace(): Promise<void> {
@@ -651,77 +803,78 @@ export class CreateCommand {
   /**
    * Chooses the install command from what the new worktree itself declares.
    * Any lockfile the install invents is an untracked file, which `close` then
-   * refuses to discard, so this returns null rather than guessing.
+   * refuses to discard, so the install is skipped rather than guessed at.
    */
-  private detectPackageManager(): { manager: string; command: string; args: string[] } | null {
+  private planInstall(checkout: CheckoutView): InstallPlan {
     if (!this.paths) {
       throw new Error('Paths not calculated');
     }
 
     const preference = this.configManager.load().preferences.packageManager;
-    const declared = this.declaredPackageManager();
+    const declared = declaredPackageManager(checkout.manifest());
+    const tracked = (name: string) =>
+      (LOCKFILES[name] ?? []).some((file) => checkout.isTracked(file));
     const manager: string | undefined =
       preference !== 'auto'
         ? preference
-        : (Object.keys(LOCKFILES).find((name) => this.isTracked(name)) ??
+        : (Object.keys(LOCKFILES).find(tracked) ??
           declared?.name ??
-          Object.keys(LOCKFILES).find((name) => this.hasIgnoredLockfile(name)));
+          Object.keys(LOCKFILES).find((name) => this.hasIgnoredLockfile(name, checkout)));
 
     if (!manager) {
-      this.log(
-        'info',
-        'No tracked lockfile or "packageManager" field, skipping dependency installation. ' +
-          'Run your package manager in the workspace if it needs one.'
-      );
-      return null;
+      return {
+        skipReason: 'No tracked lockfile or "packageManager" field',
+        advice: 'Run your package manager in the workspace if it needs one.'
+      };
     }
 
     const install = { manager, command: manager, args: ['install'] };
 
     // A git-ignored lockfile is safe to write: it never shows up as untracked.
     const lockfile = LOCKFILES[manager]?.[0];
-    if (!lockfile || this.isTracked(manager) || this.gitSucceeds('check-ignore', '-q', '--', lockfile)) {
+    if (!lockfile || tracked(manager) || checkout.isIgnored(lockfile)) {
       return install;
     }
 
     // Yarn 2+ has no flag that installs without writing yarn.lock.
     if (manager === 'yarn' && declared?.name === 'yarn' && declared.major >= 2) {
-      this.log(
-        'info',
-        'Yarn 2+ with no tracked yarn.lock, skipping dependency installation. ' +
-          'Run "yarn install" in the workspace if you want the lockfile.'
-      );
-      return null;
+      return {
+        skipReason: 'Yarn 2+ with no tracked yarn.lock',
+        advice: 'Run "yarn install" in the workspace if you want the lockfile.'
+      };
     }
 
     install.args.push(NO_LOCKFILE_FLAGS[manager]);
     return install;
   }
 
-  private declaredPackageManager(): { name: string; major: number } | null {
-    try {
-      const manifest = JSON.parse(
-        readFileSync(path.join(this.paths!.workspacePath, 'package.json'), 'utf8')
-      ) as { packageManager?: unknown };
-      const match = /^(npm|pnpm|yarn|bun)@(\d+)/.exec(String(manifest.packageManager));
-      return match ? { name: match[1], major: Number(match[2]) } : null;
-    } catch {
+  private detectPackageManager(): { manager: string; command: string; args: string[] } | null {
+    const plan = this.planInstall(this.worktreeView());
+    if ('skipReason' in plan) {
+      this.log('info', `${plan.skipReason}, skipping dependency installation. ${plan.advice}`);
       return null;
     }
+    return plan;
   }
 
-  private isTracked(manager: string): boolean {
-    return (LOCKFILES[manager] ?? []).some((file) =>
-      this.gitSucceeds('ls-files', '--error-unmatch', '--', file)
-    );
+  private worktreeView(): CheckoutView {
+    return {
+      manifest: () => {
+        try {
+          return readFileSync(path.join(this.paths!.workspacePath, 'package.json'), 'utf8');
+        } catch {
+          return null;
+        }
+      },
+      isTracked: (file) => this.gitSucceeds('ls-files', '--error-unmatch', '--', file),
+      isIgnored: (file) => this.gitSucceeds('check-ignore', '-q', '--', file)
+    };
   }
 
   /** An ignored lockfile never reaches a new worktree, so look in the main checkout. */
-  private hasIgnoredLockfile(manager: string): boolean {
+  private hasIgnoredLockfile(manager: string, checkout: CheckoutView): boolean {
     return LOCKFILES[manager].some(
-      (file) =>
-        existsSync(path.join(this.paths!.repoRoot, file)) &&
-        this.gitSucceeds('check-ignore', '-q', '--', file)
+      (file) => existsSync(path.join(this.paths!.repoRoot, file)) && checkout.isIgnored(file)
     );
   }
 
@@ -761,8 +914,91 @@ export class CreateCommand {
       this.log('success', `✅ Dependencies installed successfully using ${manager}`);
     } catch (error) {
       this.log('warn', `⚠️  Failed to install dependencies with ${manager}: ${error}`);
+      this.warnings.push(`Dependency installation failed (${command} ${args.join(' ')})`);
       this.log('info', `You can manually run "${command} ${args.join(' ')}" in the workspace directory`);
+      return;
     }
+
+    await this.runRepoSetupScript(manager, command, packageJsonPath);
+  }
+
+  /**
+   * Runs the repo's own `setup` script when package.json declares one.
+   *
+   * Installing dependencies is not always enough to make a fresh worktree
+   * runnable. Some repos require a one-time bootstrap afterwards, and a worktree
+   * that skipped it fails in ways that do not name the missing step: in
+   * juspay/lighthouse the Playwright mock suite aborts with
+   * `Cannot find package '$models'`, which reads as a broken module alias rather
+   * than an incomplete setup. Reproduced on a fresh worktree — 2 errors and 0
+   * tests before running it, 0 errors and the suite running after — with the
+   * synced .env byte-identical either way, so the env sync is not what closes
+   * the gap.
+   *
+   * Deliberately conventional rather than configurable: `setup` is the name the
+   * ecosystem already uses, and a repo without that script is unaffected.
+   * Failures and timeouts are reported in the final summary but do not fail
+   * workspace creation. Skippable with --skip-setup or WORKFORGE_SKIP_SETUP=1.
+   */
+  private async runRepoSetupScript(
+    manager: string,
+    command: string,
+    packageJsonPath: string
+  ): Promise<void> {
+    if (!this.paths) {
+      return;
+    }
+
+    if (readSetupScript(readFileSync(packageJsonPath, 'utf8')) === null) {
+      return;
+    }
+
+    if (this.isSetupSkipped()) {
+      const reason = this.config.skipSetup ? '--skip-setup' : 'WORKFORGE_SKIP_SETUP=1';
+      this.log('info', `${reason}: skipping the repo setup script`);
+      return;
+    }
+
+    this.log(
+      'info',
+      `Running the repo's setup script (${manager} run setup); skip it with --skip-setup...`
+    );
+    try {
+      await runSetupProcess({
+        command,
+        cwd: this.paths.workspacePath,
+        timeoutSeconds: this.setupTimeoutSeconds(),
+        interactive: Boolean(process.stdin.isTTY)
+      });
+      this.log('success', '✅ Repo setup script completed');
+    } catch (error) {
+      const message = `Repo setup script (${command} run setup) failed: ${toError(error).message}`;
+      this.warnings.push(message);
+      this.log('warn', `⚠️  ${message}`);
+      this.log(
+        'info',
+        `The workspace was created. Run "${command} run setup" yourself if something is missing.`
+      );
+    }
+  }
+
+  private setupTimeoutSeconds(): number {
+    const raw = process.env.WORKFORGE_SETUP_TIMEOUT_SECONDS;
+    if (!raw) {
+      return DEFAULT_SETUP_TIMEOUT_SECONDS;
+    }
+
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return seconds;
+    }
+
+    this.log(
+      'warn',
+      `⚠️  Ignoring WORKFORGE_SETUP_TIMEOUT_SECONDS="${raw}" (not a positive number); ` +
+        `using ${DEFAULT_SETUP_TIMEOUT_SECONDS}`
+    );
+    return DEFAULT_SETUP_TIMEOUT_SECONDS;
   }
 
   private async updateProjectMetadata(): Promise<void> {
@@ -774,6 +1010,67 @@ export class CreateCommand {
       ProjectIdentifier.updateMetadata(this.paths.repoRoot);
     } catch (error) {
       // Silently ignore metadata update errors
+    }
+  }
+
+  /**
+   * Opens an interactive shell inside the new worktree.
+   *
+   * This is a SUBSHELL, and the distinction matters enough to say twice: a
+   * process cannot change its parent shell's working directory, so no CLI flag
+   * can genuinely `cd` you anywhere. What this does is spawn $SHELL with its cwd
+   * set to the new worktree and hand over the terminal; `exit` unwinds back to
+   * wherever you invoked workforge from. Someone expecting a real cd will read
+   * that unwind as the feature failing, so the banner below says so plainly.
+   *
+   * Moving the parent shell would take a shell function installed by the user;
+   * this flag is for the common case where a subshell is good enough.
+   *
+   * Skipped without a TTY: in CI or a piped invocation an interactive shell has
+   * nothing to read from and would hang the run rather than fail it.
+   */
+  private switchToWorkspace(): void {
+    if (!this.paths) {
+      return;
+    }
+
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      this.log('info', '--switch ignored: not an interactive terminal.');
+      this.log('info', `  cd ${this.paths.workspacePath}`);
+      return;
+    }
+
+    const shell =
+      process.platform === 'win32'
+        ? process.env.ComSpec || 'cmd.exe'
+        : process.env.SHELL || '/bin/sh';
+
+    console.log(
+      chalk.cyan(
+        `\n↪ Opening a subshell in ${this.paths.workspacePath}\n` +
+          `  Type 'exit' to return to ${process.cwd()}\n`
+      )
+    );
+
+    try {
+      const result = spawnSync(shell, [], {
+        cwd: this.paths.workspacePath,
+        stdio: 'inherit',
+        env: {
+          ...process.env,
+          // Lets a prompt or rc file notice it is inside a workforge subshell —
+          // useful for showing the worktree name without guessing from the path.
+          WORKFORGE_WORKSPACE: this.paths.workspacePath,
+          WORKFORGE_BRANCH: this.paths.branchName
+        }
+      });
+
+      if (result.error) {
+        throw result.error;
+      }
+    } catch (error) {
+      this.log('warn', `⚠️  Could not open a shell in the workspace: ${toError(error).message}`);
+      this.log('info', `  cd ${this.paths.workspacePath}`);
     }
   }
 
@@ -795,7 +1092,9 @@ export class CreateCommand {
 
 Next steps:
   cd ${this.paths.workspacePath}
-  # Start working on your feature/fix!
+  # Start working on your feature/fix!${
+    this.config.switchTo ? '' : '\n  # (or pass --switch next time to land there directly)'
+  }
 `);
 
     if (this.warnings.length > 0) {
