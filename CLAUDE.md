@@ -12,8 +12,9 @@ WorkForge is a TypeScript CLI tool for managing Git worktrees with intelligent e
 which started its public life at **1.0.0**. "v3.0" appears in older prose here
 and refers to the third internal rewrite — the modular architecture described
 below — not to a released version. Never write a version number into source or
-docs; read it from `package.json`, which is the only thing semantic-release
-updates.
+docs; the CLI reads it from the `package.json` of the installed package.
+semantic-release sets that version at publish time and does not update the copy
+in this repository.
 
 ## Development Commands
 
@@ -52,11 +53,15 @@ or publish by hand. This mirrors `juspay/neurolink`.
 
 **Flow:** push to `release` → `.github/workflows/release.yml` → `npx
 semantic-release` → version derived from the commit messages → published to npm
-with provenance → `CHANGELOG.md` and `package.json` committed back with
-`[skip ci]` → mirrored to GitHub Packages.
+with provenance → mirrored to GitHub Packages.
+
+**Nothing is committed back.** The `release` branch requires the organisation's
+zizmor workflow, so a push from the release job is rejected. Versions come from
+git tags and release notes are on GitHub Releases. Do not add
+`@semantic-release/git` back.
 
 **Auth is token-less.** Publishing uses npm Trusted Publishing (OIDC): the
-workflow declares `id-token: write` and upgrades npm (`npm install -g npm@latest`,
+workflow declares `id-token: write` and upgrades npm (`npm install -g npm@11`,
 since OIDC needs npm >= 11.5.1). There is no `NPM_TOKEN`. This requires a
 trusted publisher configured for `@juspay/workforge` on npmjs.com, pointing at
 this repository and at `release.yml` by name — rename that file and publishing
