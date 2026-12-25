@@ -14,5 +14,6 @@
 
 Released versions are cut automatically by
 [semantic-release](https://semantic-release.gitbook.io/) from the commit
-messages on `release`. Entries below this line are generated — do not edit them
-by hand.
+messages on `release`. This file is no longer updated: releases do not commit
+back to the repository, so notes for later versions are on
+[GitHub Releases](https://github.com/juspay/workforge/releases).
