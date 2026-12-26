@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import * as path from 'path';
-import * as os from 'os';
 import { Config, ConfigValue, ConfigObject, ConfigPath } from '../types/index.js';
+import { getDataDir } from '../utils/dataDir.js';
 
 /**
  * Default configuration for WorkForge
@@ -46,7 +46,7 @@ export class ConfigManager {
   private configPath: string;
 
   constructor() {
-    this.configPath = path.join(os.homedir(), '.workforge', 'config.json');
+    this.configPath = path.join(getDataDir(), 'config.json');
   }
 
   /**

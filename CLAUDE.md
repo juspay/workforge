@@ -121,14 +121,17 @@ src/
 │   └── ListDisplay.ts # List formatting
 ├── utils/             # Utility functions
 │   ├── errors.ts      # Error handling
-│   └── strings.ts     # String transformations
+│   ├── strings.ts     # String transformations
+│   └── dataDir.ts     # Where ~/.workforge is
 ├── types/
 │   └── index.ts       # TypeScript interfaces
 └── index.ts           # CLI router (yargs)
 
 test/
 ├── helpers/
-│   └── fixtures.ts        # Isolated bare remote + clone, CLI runner
+│   ├── fixtures.ts        # Isolated bare remote + clone, CLI runner
+│   └── temp-home.ts       # Per-file temporary HOME (vitest setup file)
+├── data-dir.test.ts       # Temporary HOME and the real-home refusal
 ├── env-parser.test.ts     # Parser fidelity and sync safety (unit)
 ├── create.test.ts         # create command (drives the built CLI)
 ├── close.test.ts          # close, BranchCleaner, BackupManager, ProjectIdentifier
@@ -153,8 +156,12 @@ real projects; without that it registers as an uncommitted change and blocks
 Command tests spawn the built CLI (`dist/index.js`) rather than importing it,
 because the commands call `process.exit`. Unit tests import from `src` directly.
 
-**Serial by design.** `fileParallelism: false` — fixtures share `~/.workforge`
-state (backups, audit logs, project metadata), so parallel files would race.
+**Temporary HOME.** `test/helpers/temp-home.ts` runs before every test file and
+points HOME at a new temporary folder, which the CLI children inherit. As a
+second guard, `src/utils/dataDir.ts` refuses to use a data folder inside the real
+home when `VITEST` is set. Resolve `~/.workforge` through `getDataDir()` only.
+
+**Serial.** `fileParallelism: false`.
 
 **These tests are regression guards, not coverage.** Every one of them maps to a
 defect that shipped. Before trusting a change here, confirm the relevant test
