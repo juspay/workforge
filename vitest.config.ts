@@ -7,8 +7,8 @@ export default defineConfig({
     // suite is I/O bound rather than CPU bound.
     testTimeout: 120_000,
     hookTimeout: 60_000,
-    // Fixtures share ~/.workforge state (backups, audit logs), so files must
-    // not run concurrently.
-    fileParallelism: false
+    fileParallelism: false,
+    // Gives every test file a throwaway HOME, so nothing reaches the real one.
+    setupFiles: ['test/helpers/temp-home.ts']
   }
 });

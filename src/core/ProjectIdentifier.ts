@@ -1,9 +1,9 @@
 import { spawnSync } from 'child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from 'fs';
 import * as path from 'path';
-import * as os from 'os';
 import * as crypto from 'crypto';
 import { ProjectMetadata } from '../types/index.js';
+import { getDataDir } from '../utils/dataDir.js';
 
 /**
  * Project Identifier
@@ -83,7 +83,7 @@ export class ProjectIdentifier {
    */
   static getProjectDir(repoRoot: string): string {
     const id = this.generateId(repoRoot);
-    return path.join(os.homedir(), '.workforge', 'projects', id);
+    return path.join(getDataDir(), 'projects', id);
   }
 
   /**
@@ -94,7 +94,7 @@ export class ProjectIdentifier {
    */
   static getBackupDir(repoRoot: string): string {
     const id = this.generateId(repoRoot);
-    return path.join(os.homedir(), '.workforge', 'backups', id);
+    return path.join(getDataDir(), 'backups', id);
   }
 
   /**
@@ -158,7 +158,7 @@ export class ProjectIdentifier {
    * @returns Array of project directory paths
    */
   static getAllProjectDirs(): string[] {
-    const projectsRoot = path.join(os.homedir(), '.workforge', 'projects');
+    const projectsRoot = path.join(getDataDir(), 'projects');
 
     if (!existsSync(projectsRoot)) {
       return [];
