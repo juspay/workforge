@@ -107,10 +107,12 @@ Controls general WorkForge behavior.
 - **Description:** Package manager to use for installing dependencies
 
 **Options:**
-- `"auto"`: Auto-detect from lock files
+- `"auto"`: Detect from the new worktree: a tracked lockfile, then the `packageManager` field in `package.json`, then a git-ignored lockfile in the main repository. If none of these exist, no install runs.
 - `"npm"`: Always use npm
 - `"pnpm"`: Always use pnpm
 - `"yarn"`: Always use yarn
+
+When the chosen manager's lockfile is neither tracked nor git-ignored, the install runs without writing one, so the new worktree stays clean.
 
 **Example:**
 ```json
