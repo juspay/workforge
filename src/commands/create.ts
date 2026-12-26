@@ -11,6 +11,24 @@ import { toError } from '../utils/errors.js';
 import { toKebabCase } from '../utils/strings.js';
 
 /**
+ * Lockfiles per manager, in detection order. The first name is the one a fresh
+ * install writes.
+ */
+const LOCKFILES: Record<string, string[]> = {
+  pnpm: ['pnpm-lock.yaml'],
+  yarn: ['yarn.lock'],
+  npm: ['package-lock.json', 'npm-shrinkwrap.json'],
+  bun: ['bun.lock', 'bun.lockb']
+};
+
+const NO_LOCKFILE_FLAGS: Record<string, string> = {
+  pnpm: '--lockfile=false',
+  yarn: '--no-lockfile',
+  npm: '--no-package-lock',
+  bun: '--no-save'
+};
+
+/**
  * Create Command
  *
  * Handles workspace (worktree) creation with automatic environment setup,
@@ -630,34 +648,85 @@ export class CreateCommand {
     }
   }
 
-  private detectPackageManager(): { manager: string; command: string; args: string[] } {
+  /**
+   * Chooses the install command from what the new worktree itself declares.
+   * Any lockfile the install invents is an untracked file, which `close` then
+   * refuses to discard, so this returns null rather than guessing.
+   */
+  private detectPackageManager(): { manager: string; command: string; args: string[] } | null {
     if (!this.paths) {
       throw new Error('Paths not calculated');
     }
 
-    const globalConfig = this.configManager.load();
+    const preference = this.configManager.load().preferences.packageManager;
+    const declared = this.declaredPackageManager();
+    const manager: string | undefined =
+      preference !== 'auto'
+        ? preference
+        : (Object.keys(LOCKFILES).find((name) => this.isTracked(name)) ??
+          declared?.name ??
+          Object.keys(LOCKFILES).find((name) => this.hasIgnoredLockfile(name)));
 
-    // Check if user has preference
-    if (globalConfig.preferences.packageManager !== 'auto') {
-      const manager = globalConfig.preferences.packageManager;
-      return { manager, command: manager, args: ['install'] };
+    if (!manager) {
+      this.log(
+        'info',
+        'No tracked lockfile or "packageManager" field, skipping dependency installation. ' +
+          'Run your package manager in the workspace if it needs one.'
+      );
+      return null;
     }
 
-    // Check for lock files to determine package manager
-    const pnpmLock = path.join(this.paths.repoRoot, 'pnpm-lock.yaml');
-    const yarnLock = path.join(this.paths.repoRoot, 'yarn.lock');
-    const packageLock = path.join(this.paths.repoRoot, 'package-lock.json');
+    const install = { manager, command: manager, args: ['install'] };
 
-    if (existsSync(pnpmLock)) {
-      return { manager: 'pnpm', command: 'pnpm', args: ['install'] };
-    } else if (existsSync(yarnLock)) {
-      return { manager: 'yarn', command: 'yarn', args: ['install'] };
-    } else if (existsSync(packageLock)) {
-      return { manager: 'npm', command: 'npm', args: ['install'] };
-    } else {
-      // Default to pnpm if no lock file found
-      return { manager: 'pnpm', command: 'pnpm', args: ['install'] };
+    // A git-ignored lockfile is safe to write: it never shows up as untracked.
+    const lockfile = LOCKFILES[manager]?.[0];
+    if (!lockfile || this.isTracked(manager) || this.gitSucceeds('check-ignore', '-q', '--', lockfile)) {
+      return install;
     }
+
+    // Yarn 2+ has no flag that installs without writing yarn.lock.
+    if (manager === 'yarn' && declared?.name === 'yarn' && declared.major >= 2) {
+      this.log(
+        'info',
+        'Yarn 2+ with no tracked yarn.lock, skipping dependency installation. ' +
+          'Run "yarn install" in the workspace if you want the lockfile.'
+      );
+      return null;
+    }
+
+    install.args.push(NO_LOCKFILE_FLAGS[manager]);
+    return install;
+  }
+
+  private declaredPackageManager(): { name: string; major: number } | null {
+    try {
+      const manifest = JSON.parse(
+        readFileSync(path.join(this.paths!.workspacePath, 'package.json'), 'utf8')
+      ) as { packageManager?: unknown };
+      const match = /^(npm|pnpm|yarn|bun)@(\d+)/.exec(String(manifest.packageManager));
+      return match ? { name: match[1], major: Number(match[2]) } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isTracked(manager: string): boolean {
+    return (LOCKFILES[manager] ?? []).some((file) =>
+      this.gitSucceeds('ls-files', '--error-unmatch', '--', file)
+    );
+  }
+
+  /** An ignored lockfile never reaches a new worktree, so look in the main checkout. */
+  private hasIgnoredLockfile(manager: string): boolean {
+    return LOCKFILES[manager].some(
+      (file) =>
+        existsSync(path.join(this.paths!.repoRoot, file)) &&
+        this.gitSucceeds('check-ignore', '-q', '--', file)
+    );
+  }
+
+  private gitSucceeds(...args: string[]): boolean {
+    return spawnSync('git', args, { cwd: this.paths!.workspacePath, stdio: 'pipe' }).status === 0;
   }
 
   private async installDependencies(): Promise<void> {
@@ -675,7 +744,11 @@ export class CreateCommand {
     }
 
     // Detect package manager
-    const { manager, command, args } = this.detectPackageManager();
+    const detected = this.detectPackageManager();
+    if (!detected) {
+      return;
+    }
+    const { manager, command, args } = detected;
     this.log('info', `Detected package manager: ${manager}`);
 
     try {

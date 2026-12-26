@@ -453,10 +453,13 @@ For more details, see [Configuration Guide](./docs/configuration.md).
 The tool automatically detects your project's package manager and runs the appropriate install command:
 
 ### Detection Logic
-1. **pnpm-lock.yaml** found → Uses `pnpm install`
-2. **yarn.lock** found → Uses `yarn install`
-3. **package-lock.json** found → Uses `npm install`
-4. **No lock file** → Defaults to `pnpm install`
+The manager is read from the new worktree, in this order:
+1. A tracked lockfile: `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json` / `npm-shrinkwrap.json`, `bun.lock` / `bun.lockb`
+2. The `packageManager` field in `package.json`
+3. A git-ignored lockfile in the main repository
+4. **None of these** → the install is skipped
+
+A manager set in the configuration overrides this. If the chosen manager's lockfile is neither tracked nor git-ignored, the install runs without writing one, so the worktree stays clean for `close`. Yarn 2+ cannot do that, so its install is skipped.
 
 ### Automatic Installation
 - Runs after worktree creation and environment file copying
