@@ -9,8 +9,8 @@ WorkForge is a TypeScript CLI tool for managing Git worktrees with intelligent e
 **Binary aliases**: `workforge` and `wf`
 
 **Versioning**: published as [`@juspay/workforge`](https://www.npmjs.com/package/@juspay/workforge),
-which started its public life at **1.0.0**. "v3.0" appears in older prose here
-and refers to the third internal rewrite — the modular architecture described
+which started its public life at **1.0.0**. "v3.0" in older comments and docs
+refers to the third internal rewrite — the modular architecture described
 below — not to a released version. Never write a version number into source or
 docs; the CLI reads it from the `package.json` of the installed package.
 semantic-release sets that version at publish time and does not update the copy
@@ -113,6 +113,7 @@ src/
 │   ├── WorktreeRemover.ts      # Worktree removal
 │   ├── BranchCleaner.ts        # Branch deletion
 │   ├── AuditLogger.ts          # Audit logging
+│   ├── SetupProcess.ts         # Runs a repo's `setup` script
 │   └── SyncTargetResolver.ts  # Sync target resolution
 ├── ui/                # User interface components
 │   ├── Logger.ts      # Logging and progress
@@ -134,6 +135,9 @@ test/
 ├── data-dir.test.ts       # Temporary HOME and the real-home refusal
 ├── env-parser.test.ts     # Parser fidelity and sync safety (unit)
 ├── create.test.ts         # create command (drives the built CLI)
+├── create-install.test.ts # Install and setup-script steps of create
+├── setup-process.test.ts  # SetupProcess
+├── strings.test.ts        # String helpers
 ├── close.test.ts          # close, BranchCleaner, BackupManager, ProjectIdentifier
 ├── worktree-audit.test.ts # WorktreeResolver/Remover, audit log durability
 └── cli-help.test.ts       # --help/--version strings, asserted against package.json
@@ -143,7 +147,7 @@ test/
 
 ## Testing
 
-`pnpm test` builds, then runs Vitest. 57 tests, ~23s.
+`pnpm test` builds, then runs Vitest.
 
 **How the fixtures work.** `makeRepo()` builds a bare repository standing in for
 the remote, a `seed` checkout used to push "someone else's" commits, and the
@@ -163,8 +167,8 @@ home when `VITEST` is set. Resolve `~/.workforge` through `getDataDir()` only.
 
 **Serial.** `fileParallelism: false`.
 
-**These tests are regression guards, not coverage.** Every one of them maps to a
-defect that shipped. Before trusting a change here, confirm the relevant test
+**Regression tests matter most here.** Many of these tests pin a defect that
+shipped. Before trusting a change here, confirm the relevant test
 still fails when the fix is reverted — the suite has been mutation-checked
 against the `#`-comment, protected-branch, and remote-tip fixes.
 
@@ -201,12 +205,6 @@ Manages global configuration at `~/.workforge/config.json`.
 ### 2. ProjectIdentifier (src/core/ProjectIdentifier.ts)
 
 Generates unique project IDs from Git remote URLs.
-
-**Key Method:**
-- `generateId()` - SHA-256 hash (8 chars) of Git remote URL
-- `getProjectDir()` - Returns `~/.workforge/projects/<project-id>/`
-- `getBackupDir()` - Returns `~/.workforge/backups/<project-id>/`
-- `updateMetadata()` - Updates project metadata
 
 **Project ID Generation:**
 ```
@@ -287,19 +285,18 @@ Discovers worktrees using three-pattern resolution.
 **Example:**
 ```typescript
 // Pattern 1: Explicit path
-const wt = resolver.resolve('/path/to/worktree');
+const wt = await resolver.resolve('/path/to/worktree');
 
 // Pattern 2: Name-based
-const wt = resolver.resolve(undefined, 'feat-auth');
+const wt = await resolver.resolve(undefined, 'feat-auth');
 
 // Pattern 3: Auto-detect
-const wt = resolver.resolve(); // From current directory
+const wt = await resolver.resolve(); // From current directory
 ```
 
 **Worktree Information:**
 - Branch name
 - Worktree path
-- Main repository path
 - Commit hash
 - Is main repo flag
 - Is locked flag
@@ -346,12 +343,6 @@ primary branch in the main clone.
 
 Compares .env files and generates structured diffs.
 
-**Key Methods:**
-- `compare(sourcePath, targetPath, targets)` - Generate diff
-- `compareVariables(source, target)` - Compare variable maps
-- `filterDiff(diff, decision)` - Filter diff by decision
-- `invertDiff(diff)` - Invert source/target for bidirectional sync
-
 **Diff Structure:**
 ```typescript
 {
@@ -372,23 +363,16 @@ Compares .env files and generates structured diffs.
 
 Applies sync decisions to .env files.
 
-**Key Methods:**
-- `sync(sourcePath, targetPath, diff, decision)` - Apply sync
-- `mergeVariables(target, diff, decision)` - Merge variables
-- `dryRun(sourcePath, targetPath, diff, decision)` - Preview sync
-- `validateDecision(diff, decision)` - Validate sync decision
-
 **Sync Process:**
-1. Validate decision matches diff
-2. Load target .env (`parseFile`, keeping trivia)
-3. Merge variables based on decision — added variables are appended after
+1. Load target .env (`parseFile`, keeping trivia)
+2. Merge variables based on decision — added variables are appended after
    everything already in the target, never inserted at the source file's line number
-4. Render the new content
-5. **Round-trip guard**: re-parse that content and assert every variable the user
+3. Render the new content
+4. **Round-trip guard**: re-parse that content and assert every variable the user
    did *not* select is still present and unchanged. Any drift throws, so the
    target file is left untouched rather than silently corrupted
-6. Write updated .env
-7. Return sync result with stats
+5. Write updated .env
+6. Return sync result with stats (failures come back as `success: false`)
 
 The guard exists because `.env` is normally gitignored: a bad write is often
 unrecoverable, so a loud failure beats a silent one.
@@ -398,13 +382,6 @@ unrecoverable, so a loud failure beats a silent one.
 ### 7. BackupManager (src/core/BackupManager.ts)
 
 Manages automatic backups with rotation.
-
-**Key Methods:**
-- `createBackup(filePath)` - Create timestamped backup
-- `listBackups()` - List all backups for project
-- `restore(backupId)` - Restore from backup
-- `deleteBackup(backupId)` - Delete specific backup
-- `cleanupOldBackups()` - Auto-cleanup old backups
 
 **Backup Format:** `.env.backup.YYYY-MM-DD_HH-mm-ss`, with a `-N` suffix when
 two backups land in the same second. Written with `COPYFILE_EXCL` so a backup
@@ -431,31 +408,20 @@ Validates worktree state before closing.
 2. **Unpushed Commits**: Detects commits not pushed to remote. Indeterminate results (the remote-tracking ref is missing even after a targeted fetch) are reported as *unpushed*, never as clean
 3. **Merge Status**: Checks the branch against `<remote>/<primary>`, where the primary branch comes from `BranchResolver` — not a hardcoded `main`/`master`, and not the local branch, which is normally stale in a worktree workflow
 4. **Detached HEAD**: Detects detached HEAD state
-5. **Merge/Rebase in Progress**: Detects ongoing merge or rebase
+5. **Merge/Rebase in Progress**: Looks under `<worktree>/.git/`, which is a file
+   in a linked worktree, so today this check never fires there
+
+Uncommitted changes and a detected merge or rebase block the close (`--force`
+overrides). The other findings only warn.
 
 Refs are refreshed with a best-effort `git fetch` before any of the remote
 comparisons run.
-
-**Check Result:**
-```typescript
-{
-  canProceed: boolean,
-  blockingIssues: string[],    // Must fix before closing
-  warnings: string[],           // Can ignore with --force
-  recommendations: string[]     // Suggestions
-}
-```
 
 ---
 
 ### 9. AuditLogger (src/core/AuditLogger.ts)
 
 Logs all sync operations in dual formats.
-
-**Key Methods:**
-- `log(operation, syncResult)` - Log sync operation
-- `getHistory()` - Get sync history
-- `getStatistics()` - Get usage statistics
 
 **Durability.** The history file is a read-modify-write shared by every
 invocation against the same project, so `addToHistory` takes a `mkdir`-based
@@ -529,29 +495,29 @@ Resolves source and target for sync operations.
 - `validate(targets)` - Validate sync targets
 - `swap(targets)` - Swap source and target (for bidirectional)
 
-**Four Sync Patterns:**
+**Five Sync Patterns:**
 
 1. **Explicit Source and Target**: `--from <source> --to <target>`
    ```bash
    workforge sync-env --from feat-auth --to main
    ```
 
-2. **From Worktree to Main**: `--from <source>`
+2. **Into the Current Directory**: `--from <source>`
    ```bash
    workforge sync-env --from feat-auth
-   # Target defaults to main
+   # Target is where you run it from, not necessarily main
    ```
 
-3. **From Main to Worktree**: `--to <target>`
+3. **Out of the Current Directory**: `--to <target>`
    ```bash
    workforge sync-env --to feat-auth
-   # Source defaults to main
+   # Source is where you run it from, not necessarily main
    ```
 
 4. **Bidirectional Sync**: `--between <worktree>`
    ```bash
    workforge sync-env --between feat-auth
-   # Shows diff both ways, user chooses direction
+   # User chooses the direction, then sees the diff
    ```
 
 5. **Auto-Detect**: No arguments
@@ -585,12 +551,13 @@ Creates new Git worktrees with environment setup.
 6. Calculate paths and branch names
    - With Jira ticket: branch `type/TICKET-name`, folder `type/TICKET-name`
    - Without ticket: branch `type/name`, folder `type/name`
-7. Run preflight checks (branch collisions checked against fresh remote refs)
-8. Show existing worktrees (configurable)
+7. Run preflight checks (branch collisions checked against fresh remote refs);
+   existing worktrees are listed before step 6 (configurable)
+8. Read any `setup` script from the start point, so the confirmation can show it
 9. Confirm creation
 10. Create Git worktree — `git worktree add -b <branch> --no-track <path> <startPoint>`
 11. Copy environment files ┐
-12. Install dependencies   ├ each isolated: a failure is recorded as a warning
+12. Install, run `setup`   ├ each isolated: a failure is recorded as a warning
 13. Update project metadata┘ and the remaining steps still run
 
 **Options:**
@@ -599,6 +566,8 @@ Creates new Git worktrees with environment setup.
 - `-b, --base`: Base branch (default: auto-detect)
 - `-j, --ticket`: Jira ticket ID (internal repos)
 - `-y, --yes`: Skip confirmations
+- `--skip-setup`: Do not run the repository's `setup` script
+- `-s, --switch`: Open a subshell in the new worktree
 
 ---
 
@@ -615,13 +584,14 @@ Closes worktrees with intelligent environment sync.
    nothing is synced
 4. Show diff visualization
 5. Interactive variable selection
-6. Create backup — **a backup failure aborts the close**; the sync overwrites
-   main's `.env` in place and `.env` is normally gitignored
-7. Apply sync (guarded: unselected variables must survive unchanged)
+6. Create backup (unless `sync.createBackupBeforeSync` is false) — **a backup
+   failure aborts the close**; the sync overwrites main's `.env` in place and
+   `.env` is normally gitignored
+7. Apply sync (guarded: unselected variables must survive unchanged), then write
+   the audit entry — only when something was synced
 8. Remove worktree
 9. Delete branch (optional) — refuses the repository's primary branch, plus
    `main`/`master`, and only force-deletes when `--force` is given
-10. Log audit trail
 
 **Options:**
 - `path`: Worktree path (optional)
@@ -646,14 +616,18 @@ Closes worktrees with intelligent environment sync.
 Standalone environment variable synchronization.
 
 **Workflow:**
-1. Resolve sync targets (four patterns)
+1. Resolve sync targets (five patterns)
 2. Handle bidirectional sync (if --between)
 3. Generate environment diff
 4. Display side-by-side diff
 5. Interactive variable selection
-6. Create backup
+6. Create backup — a failure only warns, and the sync still runs
 7. Apply sync
 8. Log audit trail
+
+Steps 6 and 8 find the repository by detecting a worktree from the current
+directory. From the main repository root that fails, so no backup or audit entry
+is written.
 
 **Options:**
 - `--from`: Source path/name
@@ -706,7 +680,8 @@ compared commit *hashes*, which carry no chronological information.
 
 ### 5. Cleanup Command (src/commands/cleanup.ts)
 
-Cleans up old backups and logs.
+Deletes this project's backups (all of them without `--older-than`). It does not
+touch audit logs.
 
 **Workflow:**
 1. List all backups for project
@@ -749,12 +724,6 @@ Centralized logging with progress indicators.
 
 Side-by-side diff visualization.
 
-**Key Methods:**
-- `show(diff, targets)` - Show complete diff
-- `showSummary(diff)` - Show summary only
-- `showTable(diff)` - Show table format
-- `showNoChanges()` - Show "no changes" message
-
 **Diff Sections:**
 - **Added Variables** (green): Variables to add
 - **Modified Variables** (yellow): Variables with different values
@@ -767,69 +736,11 @@ Side-by-side diff visualization.
 
 Interactive variable selection prompts.
 
-**Key Methods:**
-- `prompt(diff, autoYes)` - Main prompt flow
-- `promptAdded(added)` - Select added variables
-- `promptModified(modified)` - Select modified variables
-- `promptRemoved(removed)` - Select removed variables
-- `promptDirection(diff)` - Choose sync direction (bidirectional)
-
 **Features:**
 - Checkbox-based selection (inquirer.js)
 - "Sync all" option
 - "Cancel sync" option
 - Direction selection for bidirectional sync
-
----
-
-## TypeScript Configuration
-
-**Target:** ES2022
-**Module:** ESNext with node resolution
-**Strict Mode:** Enabled
-**Output:** `dist/` with source maps and declarations
-
-**Key tsconfig.json settings:**
-```json
-{
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "node",
-    "strict": true,
-    "outDir": "./dist",
-    "sourceMap": true,
-    "declaration": true,
-    "esModuleInterop": true
-  }
-}
-```
-
----
-
-## Error Handling
-
-### Validation Strategy
-All validation happens **before** any filesystem or Git operations:
-
-1. **Input Validation**: Type, name, ticket format
-2. **Repository Validation**: Git repo exists, Git binary available
-3. **Branch Validation**: Branch doesn't exist locally or remotely
-4. **Path Validation**: Workspace path doesn't exist
-5. **Base Branch Validation**: Base branch exists
-
-### Safety Checks (Before Close)
-- Uncommitted changes
-- Unpushed commits
-- Merge status
-- Detached HEAD state
-- Merge/rebase in progress
-
-### Backup System
-- Automatic backup before every sync
-- Backup rotation (keep last 10)
-- Manual restore capability
-- Audit trail for all operations
 
 ---
 
@@ -882,7 +793,8 @@ Modify `detectRepositoryType()` in `create.ts` to check for different remote URL
 
 ### Adding New Package Managers
 
-Extend `detectPackageManager()` in `create.ts` with new lock file checks.
+Add its lockfiles to `LOCKFILES` and its no-lockfile flag to
+`NO_LOCKFILE_FLAGS` in `create.ts`.
 
 ### String Utilities
 
@@ -916,28 +828,3 @@ const branchName = toKebabCase('My Feature Name');
 - [TODO.md](./TODO.md) - Development roadmap
 - [PROGRESS.md](./PROGRESS.md) - Implementation progress
 - [README.md](./README.md) - User guide
-
----
-
-## Implementation Stats
-
-- **23 major implementation files**
-- **~5,700 lines of production TypeScript**
-- **12 core components**
-- **4 UI components**
-- **5 commands**
-- **Complete type safety with TypeScript 5.0+**
-- **4 comprehensive documentation guides**
-
----
-
-## Key Design Principles
-
-1. **Modular Architecture**: Separation of concerns across commands, core, UI, types
-2. **Type Safety**: Comprehensive TypeScript interfaces throughout
-3. **Configuration-Driven**: Global settings with sensible defaults
-4. **Safety First**: Validation before operations, backups before sync
-5. **Audit Trail**: Complete logging of all operations
-6. **User Experience**: Interactive prompts, clear output, progress indicators
-7. **Flexibility**: Multiple sync patterns, configurable behavior
-8. **Maintainability**: Well-documented code, clear separation of concerns
